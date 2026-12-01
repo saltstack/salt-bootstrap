@@ -94,6 +94,26 @@ process.
 Examples
 --------
 
+Pass ``-z 3008.x`` to install a nightly from that Salt series. Bootstrap
+selects the newest build containing every requested package for the host
+architecture. It uses DEBs on Debian and Ubuntu, RPMs on RHEL-family systems,
+Fedora, Amazon Linux, Photon OS and SUSE, Linux onedir archives on Arch and
+ALT Linux, and native packages on macOS. Nightly discovery on macOS requires
+``python3``. RPMs are checked against the Salt Project's nightly signing
+keys. Availability depends on the series and architecture. Alpine and
+Gentoo use distribution package paths for which Broadcom publishes no
+nightly packages. The flag performs a one-time installation without
+configuring a repository for future nightly updates.
+
+.. code-block:: shell
+
+    sudo sh bootstrap-salt.sh -z 3008.x
+
+On Windows, use ``.\bootstrap-salt.ps1 -NightlySeries 3008.x``. The
+PowerShell installer verifies the downloaded file with the SHA256 from
+Artifactory.
+
+
 To view the latest options and descriptions for ``salt-bootstrap``, use ``-h`` and the terminal:
 
 .. code:: console

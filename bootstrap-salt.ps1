@@ -18,6 +18,10 @@
     Specifies a particular version of the installer.
 
 .EXAMPLE
+    ./bootstrap-salt.ps1 -NightlySeries 3008.x
+    Installs the newest nightly Windows minion installer for the selected series.
+
+.EXAMPLE
     ./bootstrap-salt.ps1 -RunService $false
     Specifies the salt-minion service to stop and be set to manual. Useful for
     testing locally from the command line with the --local switch
@@ -113,6 +117,10 @@ param(
     # The installer's hash is only verified for Artifactory URLs. For any other
     # source it is not checked.
     [String]$RepoUrl = "https://packages.broadcom.com/artifactory/saltproject-generic/windows/",
+
+    [Parameter(Mandatory=$false)]
+    [ValidatePattern('^3[0-9]{3}\.x$')]
+    [String]$NightlySeries,
 
     [Parameter(Mandatory=$false, ValueFromPipeline=$True)]
     [Alias("c")]
@@ -387,6 +395,30 @@ function Get-AvailableVersions {
     return $versions_table
 }
 
+function Get-NightlyInstaller {
+    param([String]$ListingUrl, [String]$Series, [String]$Architecture)
+
+    $major = [regex]::Escape($Series.Split('.')[0])
+    $platform = [regex]::Escape($Architecture)
+    $pattern = "^/Salt-Minion-($major\.(\d+)\+(\d+)\.g[0-9a-f]+)-Py3-$platform-Setup\.exe$"
+    $listing = Invoke-RestMethod -Uri $ListingUrl -UseBasicParsing -ErrorAction Stop
+    $candidates = foreach ($child in $listing.children) {
+        if (-not $child.folder -and $child.uri -match $pattern) {
+            [PSCustomObject]@{
+                FileName = $child.uri.Substring(1)
+                Version = $Matches[1]
+                Minor = [int]$Matches[2]
+                Build = [int]$Matches[3]
+            }
+        }
+    }
+    $selected = $candidates | Sort-Object -Property Minor, Build, Version -Descending | Select-Object -First 1
+    if (-not $selected) {
+        throw "No Salt nightly installer found for $Series ($Architecture)."
+    }
+    return $selected
+}
+
 function Get-HashFromArtifactory {
     # This function uses the artifactory API to get the SHA265 Hash for the file
     # If Source is NOT artifactory, the sha will not be checked
@@ -406,6 +438,7 @@ function Get-HashFromArtifactory {
             $response = Invoke-RestMethod $full_url -UseBasicParsing
             return $response.checksums.sha256
         } catch {
+            if ($NightlySeries) { throw }
             Write-Verbose "Artifactory API Not available or file not"
             Write-Verbose "available at specified location"
             Write-Verbose "Hash will not be checked"
@@ -726,36 +759,54 @@ if ([IntPtr]::Size -eq 4) { $arch = "x86" } else { $arch = "AMD64" }
 #===============================================================================
 # Getting version information from the repo
 #===============================================================================
-$versions = Get-AvailableVersions
-
-#===============================================================================
-# Validate passed version
-#===============================================================================
-Write-Verbose "Looking up version: $Version"
-if ( $versions.Contains($Version.ToLower()) ) {
-    $Version = $versions[$Version.ToLower()]
-    Write-Verbose "Found version: $Version"
+if ($NightlySeries) {
+    if ($PSBoundParameters.ContainsKey("RepoUrl") -or $PSBoundParameters.ContainsKey("Version")) {
+        throw "Use -NightlySeries without -RepoUrl or -Version."
+    }
+    $base_url = "https://packages.broadcom.com/artifactory/saltproject-generic/nightly/windows"
+    $api_url = "https://packages.broadcom.com/artifactory/api/storage/saltproject-generic/nightly/windows"
+    $nightly = Get-NightlyInstaller -ListingUrl "$api_url/$NightlySeries" -Series $NightlySeries -Architecture $arch
+    $Version = $nightly.Version
+    $saltFileName = $nightly.FileName
+    $encodedFileName = [uri]::EscapeDataString($saltFileName)
+    $saltFileUrl = "$base_url/$NightlySeries/$encodedFileName"
+    $saltSha256 = Get-HashFromArtifactory -SaltVersion $NightlySeries -SaltFileName $encodedFileName
+    if ($saltSha256 -notmatch '^[0-9a-f]{64}$') {
+        throw "No valid Artifactory SHA256 for $saltFileName."
+    }
+    $isLocalSource = $false
 } else {
-    Write-Host "Version $Version is not available" -ForegroundColor Red
-    Write-Host "Available versions are:" -ForegroundColor Yellow
-    $versions
-    exit 1
-}
+    $versions = Get-AvailableVersions
 
-#===============================================================================
-# Get file url and sha256
-#===============================================================================
-$saltFileName = "Salt-Minion-$Version-Py3-$arch-Setup.exe"
-# A local directory or SMB share is copied, not downloaded; Invoke-WebRequest
-# only handles http(s). Matches the source types in Get-AvailableVersions.
-$isLocalSource = $base_url.StartsWith("\\") -or $base_url -match "^[A-Za-z]:\\"
-if ( $isLocalSource ) {
-    $saltFileUrl = Join-Path (Join-Path $base_url $Version) $saltFileName
-} else {
-    # RepoUrl usually ends in "/", avoid a double slash in the file URL
-    $saltFileUrl = "$($base_url.TrimEnd('/'))/$Version/$saltFileName"
+    #===============================================================================
+    # Validate passed version
+    #===============================================================================
+    Write-Verbose "Looking up version: $Version"
+    if ( $versions.Contains($Version.ToLower()) ) {
+        $Version = $versions[$Version.ToLower()]
+        Write-Verbose "Found version: $Version"
+    } else {
+        Write-Host "Version $Version is not available" -ForegroundColor Red
+        Write-Host "Available versions are:" -ForegroundColor Yellow
+        $versions
+        exit 1
+    }
+
+    #===============================================================================
+    # Get file url and sha256
+    #===============================================================================
+    $saltFileName = "Salt-Minion-$Version-Py3-$arch-Setup.exe"
+    # A local directory or SMB share is copied, not downloaded; Invoke-WebRequest
+    # only handles http(s). Matches the source types in Get-AvailableVersions.
+    $isLocalSource = $base_url.StartsWith("\\") -or $base_url -match "^[A-Za-z]:\\"
+    if ( $isLocalSource ) {
+        $saltFileUrl = Join-Path (Join-Path $base_url $Version) $saltFileName
+    } else {
+        # RepoUrl usually ends in "/", avoid a double slash in the file URL
+        $saltFileUrl = "$($base_url.TrimEnd('/'))/$Version/$saltFileName"
+    }
+    $saltSha256 = Get-HashFromArtifactory -SaltVersion $Version -SaltFileName $saltFileName
 }
-$saltSha256 = Get-HashFromArtifactory -SaltVersion $Version -SaltFileName $saltFileName
 
 #===============================================================================
 # Download minion setup file

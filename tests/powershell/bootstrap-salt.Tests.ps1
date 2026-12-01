@@ -23,6 +23,20 @@ BeforeAll {
     }
 }
 
+Describe "Get-NightlyInstaller" {
+    It "selects the latest build numerically for the requested architecture" {
+        Mock Invoke-RestMethod {
+            @{ children = @(
+                @{ uri = "/Salt-Minion-3008.5+99.gabc-Py3-AMD64-Setup.exe"; folder = $false }
+                @{ uri = "/Salt-Minion-3008.5+100.gdef-Py3-AMD64-Setup.exe"; folder = $false }
+                @{ uri = "/Salt-Minion-3008.5+101.gfff-Py3-x86-Setup.exe"; folder = $false }
+            ) }
+        }
+        $result = Get-NightlyInstaller -ListingUrl "https://example.test/nightly/windows/3008.x" -Series "3008.x" -Architecture "AMD64"
+        $result.Version | Should -Be "3008.5+100.gdef"
+    }
+}
+
 Describe "Get-MajorVersion" {
     It "returns the major version of <version>" -ForEach @(
         @{ version = "3006.7";  expected = "3006" }

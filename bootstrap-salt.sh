@@ -297,6 +297,8 @@ _FORCE_SHALLOW_CLONE=$BS_FALSE
 _DISABLE_SSL=$BS_FALSE
 _DISABLE_REPOS=$BS_FALSE
 _CUSTOM_REPO_URL="null"
+_NIGHTLY_SERIES=""
+_NIGHTLY_FORMAT=""
 _CUSTOM_MASTER_CONFIG="null"
 _CUSTOM_MINION_CONFIG="null"
 _QUIET_GIT_INSTALLATION=$BS_FALSE
@@ -461,11 +463,13 @@ __usage() {
     -X  Do not start daemons after installation
     -y  Also install salt-ssh
     -Y  Also install salt-proxy
+    -z  Install the newest matching nightly packages for a series such as 3008.x.
+        Uses the public Artifactory artifact listing.
 
 EOT
 }   # ----------  end of function __usage  ----------
 
-while getopts ':hvnDc:e:g:Gx:k:s:MSWNXCPFUKIA:i:Lp:dH:bflV:J:j:rR:T:aqQyY' opt
+while getopts ':hvnDc:e:g:Gx:k:s:MSWNXCPFUKIA:i:Lp:dH:bflV:J:j:rR:T:aqQyYz:' opt
 do
   case "${opt}" in
 
@@ -516,6 +520,7 @@ do
     x )  _PY_EXE="$OPTARG"                              ;;
     y )  _INSTALL_SSH=$BS_TRUE                          ;;
     Y )  _INSTALL_PROXY=$BS_TRUE                        ;;
+    z )  _NIGHTLY_SERIES=$OPTARG                         ;;
 
     \?)  echo
          echoerror "Option does not exist : $OPTARG"
@@ -1857,6 +1862,29 @@ echo
 
 # Simplify distro name naming on functions
 DISTRO_NAME_L=$(echo "$DISTRO_NAME" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-zA-Z0-9_ ]//g' | sed -Ee 's/([[:space:]])+/_/g' | sed -Ee 's/tumbleweed//' )
+
+if [ -n "$_NIGHTLY_SERIES" ]; then
+    case "$DISTRO_NAME_L" in
+        debian|ubuntu) _NIGHTLY_FORMAT=deb ;;
+        fedora|centos|red_hat_*|almalinux|rocky_linux|oracle_linux|scientific_linux|amazon_linux_ami|vmware_photon_os|opensuse*|suse|sled)
+            _NIGHTLY_FORMAT=rpm ;;
+        arch_linux|alt_linux) _NIGHTLY_FORMAT=onedir ;;
+        macosx) _NIGHTLY_FORMAT=macos ;;
+        *) echoerror "No compatible published Salt nightlies for $DISTRO_NAME."; exit 1 ;;
+    esac
+    case "$_NIGHTLY_SERIES" in
+        3[0-9][0-9][0-9].x) ;;
+        *) echoerror "Specify a nightly series such as 3008.x."; exit 1 ;;
+    esac
+    if { [ "$ITYPE" != "stable" ] && [ "$ITYPE" != "onedir" ]; } ||
+        [ "$STABLE_REV" != "latest" ] || [ "$ONEDIR_REV" != "latest" ] || [ "$_CUSTOM_REPO_URL" != "null" ] ||
+        [ "$_CONFIG_ONLY" -eq "$BS_TRUE" ] || [ "$_QUICK_START" -eq "$BS_TRUE" ]; then
+        echoerror "Use -z with the default install type and without -R, -C or -Q."
+        exit 1
+    fi
+    ITYPE="onedir"
+    _DISABLE_REPOS=$BS_TRUE
+fi
 
 # Simplify version naming on functions
 if [ "$DISTRO_VERSION" = "" ] || [ ${_SIMPLIFY_VERSION} -eq $BS_FALSE ]; then
@@ -3632,7 +3660,7 @@ install_ubuntu_onedir() {
     fi
 
     # shellcheck disable=SC2086
-    __apt_get_install_noinput ${__PACKAGES} || return 1
+    __install_salt_debs ${__PACKAGES} || return 1
 
     return 0
 }
@@ -3973,6 +4001,161 @@ install_debian_git_deps() {
     return 0
 }
 
+__select_nightly_artifacts() {
+    python3 - "$@" <<'PYTHON'
+import json
+import re
+import sys
+
+listing, major, artifact_format, arch, *packages = sys.argv[1:]
+with open(listing, encoding="utf-8") as file:
+    children = json.load(file)["children"]
+arch = re.escape(arch)
+version = rf"(?P<version>{re.escape(major)}\.(?P<minor>\d+)\+(?P<build>\d+)\.g[0-9a-f]+)"
+patterns = dict(
+    deb=rf"/(?P<package>salt-[a-z]+)_{version}_{arch}\.deb",
+    rpm=rf"/(?P<package>salt(?:-[a-z]+)?)-{version}-(?P<release>\d+)\.{arch}\.rpm",
+    macos=rf"/salt-{version}-py3-{arch}\.pkg",
+    onedir=rf"/salt-{version}-onedir-linux-{arch}\.tar\.xz",
+)
+pattern = re.compile(patterns[artifact_format])
+builds = {}
+for child in children:
+    match = pattern.fullmatch(child["uri"]) if not child["folder"] else None
+    if match:
+        fields = match.groupdict()
+        key = (int(fields["minor"]), int(fields["build"]), int(fields.get("release", 0)), fields["version"])
+        builds.setdefault(key, {})[fields.get("package", "")] = child["uri"][1:]
+packages = packages or [""]
+complete = [key for key, available in builds.items() if set(packages) <= available.keys()]
+if not complete:
+    sys.exit(1)
+selected = builds[max(complete)]
+for package in packages:
+    print(selected[package])
+PYTHON
+}
+
+__resolve_nightly_artifacts() {
+    nightly_listing="$1/list.json"
+    nightly_arch=$2
+    shift 2
+    nightly_path="saltproject-generic/nightly/${_NIGHTLY_FORMAT}/${_NIGHTLY_SERIES}"
+    __fetch_url "$nightly_listing" "https://${_REPO_URL}/api/storage/${nightly_path}" || return 1
+    nightly_artifacts=$(__select_nightly_artifacts "$nightly_listing" "${_NIGHTLY_SERIES%.x}" "$_NIGHTLY_FORMAT" "$nightly_arch" "$@") || {
+        echoerror "No complete Salt nightly build found for ${_NIGHTLY_SERIES} (${_NIGHTLY_FORMAT}, $nightly_arch)."
+        return 1
+    }
+}
+
+__nightly_artifact_url() {
+    printf 'https://%s/saltproject-generic/nightly/%s/%s/%s\n' \
+        "$_REPO_URL" "$_NIGHTLY_FORMAT" "$_NIGHTLY_SERIES" "$(printf '%s' "$1" | sed 's/+/%2B/')"
+}
+
+__nightly_single_artifact_url() {
+    (
+        if ! __check_command_exists python3; then
+            echoerror "Nightly artifact discovery requires python3." >&2
+            exit 1
+        fi
+        nightly_dir=$(mktemp -d "${_TMP_DIR}/salt-nightly.XXXXXXXX") || exit 1
+        trap 'rm -f -- "$nightly_dir"/list.json; rmdir -- "$nightly_dir"' 0
+        __resolve_nightly_artifacts "$nightly_dir" "$1" >&2 || exit 1
+        __nightly_artifact_url "$nightly_artifacts"
+    )
+}
+
+__verify_nightly_rpms() {
+    nightly_key_dir=$1
+    shift
+    nightly_root="saltproject-generic/nightly"
+    __fetch_url "$nightly_key_dir/keys.json" "https://${_REPO_URL}/api/storage/${nightly_root}" || return 1
+    nightly_keys=$(python3 - "$nightly_key_dir/keys.json" <<'PYTHON'
+import json
+import re
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as file:
+    children = json.load(file)["children"]
+for child in children:
+    if not child["folder"] and re.fullmatch(r"/SALTPROJECT-NIGHTLY-GPG-PUBKEY-[0-9]{4}\.pub", child["uri"]):
+        print(child["uri"][1:])
+PYTHON
+    ) || return 1
+    if [ -z "$nightly_keys" ]; then
+        echoerror "No Salt nightly RPM signing keys found."
+        return 1
+    fi
+    while IFS= read -r nightly_key; do
+        __fetch_url "$nightly_key_dir/$nightly_key" "https://${_REPO_URL}/${nightly_root}/${nightly_key}" || return 1
+        rpm --import "$nightly_key_dir/$nightly_key" || return 1
+    done <<EOF
+$nightly_keys
+EOF
+    rpm --checksig "$@"
+}
+
+__install_salt_nightly_packages() {
+    (
+        nightly_install=$1
+        shift
+        case "$_NIGHTLY_FORMAT" in
+            deb)
+                nightly_arch=$(dpkg --print-architecture) || exit 1
+                set -- salt-common "$@"
+                ;;
+            rpm)
+                nightly_arch=$(rpm --eval '%{_arch}') || exit 1
+                set -- salt "$@"
+                ;;
+        esac
+        if ! __check_command_exists python3; then
+            if [ "$_NO_DEPS" -eq "$BS_TRUE" ]; then
+                echoerror "Nightly package discovery requires python3."
+                exit 1
+            fi
+            "$nightly_install" python3 || exit 1
+        fi
+        if ! __check_command_exists curl && ! __check_command_exists wget; then
+            if [ "$_NO_DEPS" -eq "$BS_TRUE" ]; then
+                echoerror "Nightly package discovery requires curl or wget."
+                exit 1
+            fi
+            "$nightly_install" curl ca-certificates || exit 1
+        fi
+        nightly_dir=$(mktemp -d "${_TMP_DIR}/salt-nightly.XXXXXXXX") || exit 1
+        trap 'rm -f -- "$nightly_dir"/*.json "$nightly_dir"/*.deb "$nightly_dir"/*.rpm "$nightly_dir"/*.pub; rmdir -- "$nightly_dir"' 0
+        __resolve_nightly_artifacts "$nightly_dir" "$nightly_arch" "$@" || exit 1
+        set --
+        while IFS= read -r nightly_name; do
+            nightly_file="$nightly_dir/$nightly_name"
+            echoinfo "Downloading Salt nightly $nightly_name."
+            __fetch_url "$nightly_file" "$(__nightly_artifact_url "$nightly_name")" || exit 1
+            set -- "$@" "$nightly_file"
+        done <<EOF
+$nightly_artifacts
+EOF
+        if [ "$_NIGHTLY_FORMAT" = rpm ]; then
+            __verify_nightly_rpms "$nightly_dir" "$@" || exit 1
+        fi
+        "$nightly_install" "$@"
+    )
+}
+
+__install_salt_debs() {
+    if [ -n "$_NIGHTLY_SERIES" ]; then
+        __install_salt_nightly_packages __apt_get_install_noinput "$@"
+    else
+        __apt_get_install_noinput "$@"
+    fi
+}
+
+__install_salt_nightly_yum() {
+    # Local RPMs must be installed in one transaction, including on Oracle Linux.
+    yum -y install "$@"
+}
+
 install_debian_stable() {
 
     __wait_for_apt apt-get update || return 1
@@ -4094,7 +4277,7 @@ install_debian_onedir() {
     fi
 
     # shellcheck disable=SC2086
-    __apt_get_install_noinput ${__PACKAGES} || return 1
+    __install_salt_debs ${__PACKAGES} || return 1
 
     return 0
 }
@@ -4508,6 +4691,12 @@ install_fedora_onedir() {
         __PACKAGES="${__PACKAGES} salt-proxy$MINOR_VER_STRG"
     fi
 
+    if [ -n "$_NIGHTLY_SERIES" ]; then
+        # shellcheck disable=SC2086
+        __install_salt_nightly_packages __install_salt_nightly_yum ${__PACKAGES}
+        return $?
+    fi
+
     # shellcheck disable=SC2086
     dnf makecache || return 1
     __yum_install_noinput ${__PACKAGES} || return 1
@@ -4909,6 +5098,12 @@ install_centos_onedir() {
 
     if [ "$_INSTALL_PROXY" -eq $BS_TRUE ]; then
         __PACKAGES="${__PACKAGES} salt-proxy$MINOR_VER_STRG"
+    fi
+
+    if [ -n "$_NIGHTLY_SERIES" ]; then
+        # shellcheck disable=SC2086
+        __install_salt_nightly_packages __install_salt_nightly_yum ${__PACKAGES}
+        return $?
     fi
 
     # shellcheck disable=SC2086
@@ -6240,6 +6435,10 @@ install_amazon_linux_ami_2_check_services() {
 }
 
 install_amazon_linux_ami_2_onedir() {
+    if [ -n "$_NIGHTLY_SERIES" ]; then
+        install_centos_onedir
+        return $?
+    fi
     install_centos_stable || return 1
     return 0
 }
@@ -6434,6 +6633,10 @@ install_amazon_linux_ami_2023_check_services() {
 }
 
 install_amazon_linux_ami_2023_onedir() {
+    if [ -n "$_NIGHTLY_SERIES" ]; then
+        install_centos_onedir
+        return $?
+    fi
     install_centos_stable || return 1
     return 0
 }
@@ -6586,7 +6789,15 @@ install_arch_linux_onedir() {
     # latest GA release for that series via the artifactory directory listing
     # (same mechanism used for macOS/Windows/Photon onedir installs). A full
     # version string (e.g. "3006.26") is used as-is.
-    if [ "$version" = "latest" ]; then
+    if [ -n "$_NIGHTLY_SERIES" ]; then
+        case "$CPU_ARCH_L" in
+            x86_64) arch=x86_64 ;;
+            aarch64|arm64) arch=arm64 ;;
+            *) echoerror "No Linux onedir nightly for $CPU_ARCH_L."; return 1 ;;
+        esac
+        url=$(__nightly_single_artifact_url "$arch") || return 1
+        tarball=${url##*/}
+    elif [ "$version" = "latest" ]; then
         __get_packagesite_onedir_latest || return 1
         version="$_GENERIC_PKG_VERSION"
     elif [ "$(echo "$version" | grep -E '^[0-9]{4}$')" != "" ]; then
@@ -6596,14 +6807,16 @@ install_arch_linux_onedir() {
         version=$(__salt_version_string "$version")
     fi
 
-    tarball="salt-${version}-onedir-linux-${arch}.tar.xz"
     # GitHub Releases doesn't carry an onedir tarball asset for every
     # historical point release (only newer ones do), while the artifactory
     # generic repo has the complete history - it's the same source already
     # used by the macOS/Windows/Photon onedir installers, and by the CI
     # images' own provisioning.
-    url="https://${_REPO_URL}/saltproject-generic/onedir/${version}/${tarball}"
-    extractdir="/tmp/salt-${version}-onedir-linux-${arch}"
+    if [ -z "$_NIGHTLY_SERIES" ]; then
+        tarball="salt-${version}-onedir-linux-${arch}.tar.xz"
+        url="https://${_REPO_URL}/saltproject-generic/onedir/${version}/${tarball}"
+    fi
+    extractdir="/tmp/${tarball%.tar.xz}"
 
     echoinfo "Downloading Salt onedir: $url"
     wget -q "$url" -O "/tmp/${tarball}" || return 1
@@ -7230,7 +7443,9 @@ install_vmware_photon_os_onedir() {
     STABLE_REV=$ONEDIR_REV
     _GENERIC_PKG_VERSION=""
 
-    if [ "$(echo "$STABLE_REV" | grep -E '^[0-9]{4}$')" != "" ]; then
+    if [ -n "$_NIGHTLY_SERIES" ]; then
+        MINOR_VER_STRG=""
+    elif [ "$(echo "$STABLE_REV" | grep -E '^[0-9]{4}$')" != "" ]; then
         # Major version Salt, config and repo already setup
         __get_packagesite_onedir_latest "$STABLE_REV" || return 1
         MINOR_VER_STRG="-$_GENERIC_PKG_VERSION"
@@ -7269,6 +7484,12 @@ install_vmware_photon_os_onedir() {
 
     if [ "$_INSTALL_PROXY" -eq $BS_TRUE ]; then
         __PACKAGES="${__PACKAGES} salt-proxy$MINOR_VER_STRG"
+    fi
+
+    if [ -n "$_NIGHTLY_SERIES" ]; then
+        # shellcheck disable=SC2086
+        __install_salt_nightly_packages __tdnf_install_noinput ${__PACKAGES}
+        return $?
     fi
 
     # shellcheck disable=SC2086
@@ -7549,6 +7770,12 @@ install_opensuse_stable() {
         __PACKAGES="${__PACKAGES} salt-proxy$MINOR_VER_STRG"
     fi
 
+    if [ -n "$_NIGHTLY_SERIES" ]; then
+        # shellcheck disable=SC2086
+        __install_salt_nightly_packages __zypper_install ${__PACKAGES}
+        return $?
+    fi
+
     # shellcheck disable=SC2086
     __zypper_install $__PACKAGES || return 1
 
@@ -7573,6 +7800,12 @@ install_opensuse_stable_post() {
         [ $fname = "master" ] && [ "$_INSTALL_MASTER" -eq $BS_FALSE ] && continue
         [ $fname = "minion" ] && [ "$_INSTALL_MINION" -eq $BS_FALSE ] && continue
         [ $fname = "syndic" ] && [ "$_INSTALL_SYNDIC" -eq $BS_FALSE ] && continue
+
+        if [ -n "$_NIGHTLY_SERIES" ] && __check_command_exists systemctl; then
+            # The generic RPM ships both a native unit and a SysV script.
+            SYSTEMCTL_SKIP_SYSV=1 systemctl --no-reload enable "salt-$fname.service" || return 1
+            continue
+        fi
 
         if [ "$_SYSTEMD_FUNCTIONAL" -eq $BS_TRUE ]; then
             systemctl is-enabled salt-$fname.service || (systemctl preset salt-$fname.service && systemctl enable salt-$fname.service)
@@ -7679,7 +7912,11 @@ install_opensuse_check_services() {
         [ $fname = "minion" ] && [ "$_INSTALL_MINION" -eq $BS_FALSE ] && continue
         [ $fname = "syndic" ] && [ "$_INSTALL_SYNDIC" -eq $BS_FALSE ] && continue
 
-        __check_services_systemd salt-$fname > /dev/null 2>&1 || __check_services_systemd salt-$fname.service > /dev/null 2>&1 || return 1
+        if [ -n "$_NIGHTLY_SERIES" ] && __check_command_exists systemctl; then
+            SYSTEMCTL_SKIP_SYSV=1 systemctl is-enabled "salt-$fname.service" >/dev/null || return 1
+        else
+            __check_services_systemd salt-$fname > /dev/null 2>&1 || __check_services_systemd salt-$fname.service > /dev/null 2>&1 || return 1
+        fi
     done
 
     return 0
@@ -8419,6 +8656,11 @@ install_macosx_stable_deps() {
 
 install_macosx_onedir_deps() {
 
+    if [ -n "$_NIGHTLY_SERIES" ]; then
+        SALTPKGCONFURL=$(__nightly_single_artifact_url "$CPU_ARCH_L") || return 1
+        PKG=${SALTPKGCONFURL##*/}
+        return 0
+    fi
     __configure_macosx_pkg_details_onedir || return 1
     return 0
 }
@@ -8707,7 +8949,15 @@ install_alt_linux_onedir() {
     # latest GA release for that series via the artifactory directory listing
     # (same mechanism used for macOS/Windows/Photon onedir installs). A full
     # version string (e.g. "3006.26") is used as-is.
-    if [ "$version" = "latest" ]; then
+    if [ -n "$_NIGHTLY_SERIES" ]; then
+        case "$CPU_ARCH_L" in
+            x86_64) arch=x86_64 ;;
+            aarch64|arm64) arch=arm64 ;;
+            *) echoerror "No Linux onedir nightly for $CPU_ARCH_L."; return 1 ;;
+        esac
+        url=$(__nightly_single_artifact_url "$arch") || return 1
+        tarball=${url##*/}
+    elif [ "$version" = "latest" ]; then
         __get_packagesite_onedir_latest || return 1
         version="$_GENERIC_PKG_VERSION"
     elif [ "$(echo "$version" | grep -E '^[0-9]{4}$')" != "" ]; then
@@ -8717,13 +8967,15 @@ install_alt_linux_onedir() {
         version=$(__salt_version_string "$version")
     fi
 
-    tarball="salt-${version}-onedir-linux-${arch}.tar.xz"
     # GitHub Releases doesn't carry an onedir tarball asset for every
     # historical point release (only newer ones do), while the artifactory
     # generic repo has the complete history - it's the same source already
     # used by the macOS/Windows/Photon onedir installers, and by the CI
     # images' own provisioning.
-    url="https://${_REPO_URL}/saltproject-generic/onedir/${version}/${tarball}"
+    if [ -z "$_NIGHTLY_SERIES" ]; then
+        tarball="salt-${version}-onedir-linux-${arch}.tar.xz"
+        url="https://${_REPO_URL}/saltproject-generic/onedir/${version}/${tarball}"
+    fi
     extractdir="/opt/saltstack/salt"
 
     echoinfo "Downloading Salt onedir: $url"

@@ -262,6 +262,7 @@ _INSTALL_PROXY=$BS_FALSE
 _VIRTUALENV_DIR=${BS_VIRTUALENV_DIR:-"null"}
 _START_DAEMONS=$BS_TRUE
 _DISABLE_SALT_CHECKS=$BS_FALSE
+_SKIP_EOL_CHECK=$BS_FALSE
 _ECHO_DEBUG=${BS_ECHO_DEBUG:-$BS_FALSE}
 _CONFIG_ONLY=$BS_FALSE
 _PIP_ALLOWED=${BS_PIP_ALLOWED:-$BS_FALSE}
@@ -394,6 +395,8 @@ __usage() {
         Only supported for onedir installs on Linux.
         Packages that need compiling or system libraries can be satisfied
         with -p, for example: -p build-essential -p libmariadb-dev
+    -E  Skip the distribution end-of-life check. End-of-life releases remain
+        unsupported. All other checks still apply.
     -f  Force shallow cloning for git installations.
         This may result in an "n/a" in the version number.
     -F  Allow copied files to overwrite existing (config, init.d, etc)
@@ -465,7 +468,7 @@ __usage() {
 EOT
 }   # ----------  end of function __usage  ----------
 
-while getopts ':hvnDc:e:g:Gx:k:s:MSWNXCPFUKIA:i:Lp:dH:bflV:J:j:rR:T:aqQyY' opt
+while getopts ':hvnDc:e:Eg:Gx:k:s:MSWNXCPFUKIA:i:Lp:dH:bflV:J:j:rR:T:aqQyY' opt
 do
   case "${opt}" in
 
@@ -475,6 +478,7 @@ do
     D )  _ECHO_DEBUG=$BS_TRUE                           ;;
     c )  _TEMP_CONFIG_DIR="$OPTARG"                     ;;
     e )  _PIP_REQUIREMENTS_FILE="$OPTARG"               ;;
+    E )  _SKIP_EOL_CHECK=$BS_TRUE                       ;;
     g )  _SALT_REPO_URL=$OPTARG                         ;;
 
     G )  echowarn "The '-G' option is DEPRECATED and will be removed in the future stable release!"
@@ -1690,6 +1694,11 @@ __debian_codename_translation() {
 #   DESCRIPTION:  Check for end of life distribution versions
 #----------------------------------------------------------------------------------------------------------------------
 __check_end_of_life_versions() {
+    if [ "$_SKIP_EOL_CHECK" -eq $BS_TRUE ]; then
+        echowarn "Skipping the distribution end-of-life check (-E). End-of-life releases remain unsupported."
+        return 0
+    fi
+
     case "${DISTRO_NAME_L}" in
         debian)
             # Debian 11 (bullseye) reached end of LTS support on 2026-08-31.
@@ -8030,7 +8039,7 @@ install_gentoo_deps() {
         # Set the libcloud use flag, if it is not set yet
         if [ -z "${SALT_USE_FLAGS}" ]; then
             echo "app-admin/salt libcloud" >> ${SALT_USE_FILE}
-        elif [ -z "${SALT_USE_FLAG_LIBCLOUD}" ]; then
+        elif [ "${SALT_USE_FLAG_LIBCLOUD}" = "" ]; then
             sed 's#^\([<>=~]*app-admin/salt[^ ]*\)\(.*\)#\1 libcloud\2#g' -i ${SALT_USE_FILE}
         fi
     fi

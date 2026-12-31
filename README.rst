@@ -172,6 +172,8 @@ To view the latest options and descriptions for ``salt-bootstrap``, use ``-h`` a
         Only supported for onedir installs on Linux.
         Packages that need compiling or system libraries can be satisfied
         with -p, for example: -p build-essential -p libmariadb-dev
+    -E  Skip the distribution end-of-life check. End-of-life releases remain
+        unsupported. All other checks still apply.
     -f  Force shallow cloning for git installations.
         This may result in an "n/a" in the version number.
     -F  Allow copied files to overwrite existing (config, init.d, etc)
@@ -585,6 +587,15 @@ you can add your bootstrap-salt script to your salt cloud configuration and poin
 
 Unsupported Distributions
 -------------------------
+
+If an appliance runs an older release of a recognized distribution, you can use
+``-E`` to attempt an installation. Bootstrap prints a warning and skips only the
+end-of-life check. Salt's onedir packages include Python, but the system still
+needs compatible packages and repositories.
+
+.. code:: console
+
+  sudo sh bootstrap-salt.sh -E onedir
 
 If you are running a Linux distribution that is not supported yet or is not correctly identified,
 please run the following commands and report their output when creating an issue:

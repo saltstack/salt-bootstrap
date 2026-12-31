@@ -7069,6 +7069,10 @@ install_vmware_photon_os_git_deps() {
     ## Photon 5 container is missing systemd on default installation
     if [ "${DISTRO_MAJOR_VERSION}" -lt 5  ]; then
         __PACKAGES="${__PACKAGES} python${PY_PKG_VER}-tornado"
+    else
+        # Updating Python alone can leave pyexpat linked against an older libexpat.
+        # Request expat-devel explicitly so tdnf also updates the matching runtime.
+        __PACKAGES="${__PACKAGES} expat-devel"
     fi
 
     # shellcheck disable=SC2086

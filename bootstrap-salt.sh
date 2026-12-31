@@ -8039,7 +8039,7 @@ install_gentoo_deps() {
         # Set the libcloud use flag, if it is not set yet
         if [ -z "${SALT_USE_FLAGS}" ]; then
             echo "app-admin/salt libcloud" >> ${SALT_USE_FILE}
-        elif [ -z "${SALT_USE_FLAG_LIBCLOUD}" ]; then
+        elif [ "${SALT_USE_FLAG_LIBCLOUD}" = "" ]; then
             sed 's#^\([<>=~]*app-admin/salt[^ ]*\)\(.*\)#\1 libcloud\2#g' -i ${SALT_USE_FILE}
         fi
     fi

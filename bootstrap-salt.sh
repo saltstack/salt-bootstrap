@@ -4964,12 +4964,9 @@ install_centos_restart_daemons() {
         [ $fname = "minion" ] && [ "$_INSTALL_MINION" -eq $BS_FALSE ] && continue
         [ $fname = "syndic" ] && [ "$_INSTALL_SYNDIC" -eq $BS_FALSE ] && continue
 
-        if [ -f /etc/init.d/salt-$fname ]; then
-            # Disable stdin to fix shell session hang on killing tee pipe
-            service salt-$fname stop < /dev/null > /dev/null 2>&1
-            service salt-$fname start < /dev/null
-        elif [ "$_SYSTEMD_FUNCTIONAL" -eq $BS_TRUE ]; then
-            # CentOS 7 uses systemd
+        # RPMs can ship both a systemd unit and a SysV init script.
+        # Use the same service manager that enabled the unit during post-install.
+        if [ "$_SYSTEMD_FUNCTIONAL" -eq $BS_TRUE ]; then
             /usr/bin/systemctl stop salt-$fname > /dev/null 2>&1
             /usr/bin/systemctl start salt-$fname.service && continue
             echodebug "Failed to start salt-$fname using systemd"
@@ -4977,6 +4974,10 @@ install_centos_restart_daemons() {
                 systemctl status salt-$fname.service
                 journalctl -xe
             fi
+        elif [ -f "/etc/init.d/salt-$fname" ]; then
+            # Disable stdin to fix shell session hang on killing tee pipe
+            service salt-$fname stop < /dev/null > /dev/null 2>&1
+            service salt-$fname start < /dev/null
         fi
     done
 }
@@ -5010,10 +5011,10 @@ install_centos_check_services() {
         [ $fname = "master" ] && [ "$_INSTALL_MASTER" -eq $BS_FALSE ] && continue
         [ $fname = "syndic" ] && [ "$_INSTALL_SYNDIC" -eq $BS_FALSE ] && continue
 
-        if [ -f "/etc/init.d/salt-$fname" ]; then
-            __check_services_sysvinit "salt-$fname" || return 1
-        elif [ "$_SYSTEMD_FUNCTIONAL" -eq $BS_TRUE ]; then
+        if [ "$_SYSTEMD_FUNCTIONAL" -eq $BS_TRUE ]; then
             __check_services_systemd "salt-$fname" || return 1
+        elif [ -f "/etc/init.d/salt-$fname" ]; then
+            __check_services_sysvinit "salt-$fname" || return 1
         fi
     done
 
